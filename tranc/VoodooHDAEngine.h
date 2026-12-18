@@ -16,6 +16,9 @@ class IOAudioSelectorControl;
 class IOAudioLevelControl;
 class IOAudioToggleControl;
 
+extern int gVoodooHarmanDspEnable;
+extern int gVoodooHarmanDspGain;
+
 class VoodooHDAEngine : public IOAudioEngine
 {
 	OSDeclareDefaultStructors(VoodooHDAEngine)
@@ -32,6 +35,15 @@ public:
 	VoodooHDADevice *mDevice;
 	IOAudioStream *mStream;
 	bool emptyStream;
+	bool mIsInternalSpeaker;
+	float mDspHist[2][256];
+	UInt32 mDspPos;
+	float mDspEnv;
+	UInt32 mDspExpectedFrame;
+	bool mUseSoftVolume;
+	bool mSoftMuted;
+	float mSoftGainL;
+	float mSoftGainR;
 
 	const char *mPortName;
 	char mPortNameBuf[64];
@@ -87,6 +99,9 @@ public:
 
 	virtual IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 firstSampleFrame,
 			UInt32 numSampleFrames, const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream) override;
+	void updateHarmanDspTarget();
+	void resetSpeakerDsp();
+	void processSpeakerDsp(const float *inInterleaved, float *outInterleaved, UInt32 numFrames);
 	virtual IOReturn convertInputSamples(const void *sampleBuf, void *destBuf, UInt32 firstSampleFrame,
 			UInt32 numSampleFrames, const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream) override;
 	virtual OSString *getLocalUniqueID() override;

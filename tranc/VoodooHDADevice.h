@@ -180,6 +180,7 @@ public:
 	UInt16 mMixerDefaults[SOUND_MIXER_NRDEVICES];
 	bool mAllowMSI;
 	bool mDmaPosMemAllocated;
+	volatile bool mRtd3Suspended;
   
   void handleHDMIHotPlug(int hdmiIndex, bool connected);
   int findHDMIPinByTag(UInt8 tag);
@@ -204,6 +205,9 @@ public:
 
 	virtual IOReturn performPowerStateChange(IOAudioDevicePowerState oldPowerState,
 			IOAudioDevicePowerState newPowerState, UInt32 *microsecondsUntilComplete) override;
+	virtual IOReturn message(UInt32 type, IOService *provider, void *argument) override;
+	static IOReturn rtd3MessageAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+	IOReturn handleRtd3Message(UInt32 type);
 	bool suspend();
 	bool resume();
 
@@ -391,6 +395,7 @@ public:
 	void unlockPrefPanelMemoryBuf();
 	
   void hdaa_eld_handler(Widget *widget);
+  void applyELDMonitorNameToSlot(Widget *widget);
 	void catPinName(Widget *widget); //UInt32 config, char *buf, size_t size);
 	
 	void changeSliderValue(UInt8 tabNum, UInt8 sliderNum, UInt8 newValue);

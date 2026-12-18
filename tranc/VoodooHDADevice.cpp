@@ -127,6 +127,67 @@ static inline const char *amdGpuFamilyNameForHDAPolicy(VoodooHDAAMDGPUFamily fam
   }
 }
 
+static bool extractMonitorNameFromELD(const uint8_t *eld, int eldLen, char *outBuf, size_t outSize)
+{
+  if (!eld || eldLen < 20 || !outBuf || outSize < 2)
+    return false;
+  if (((eld[0] >> 3) & 0x1f) != 2)
+    return false;
+  int mnl = eld[4] & 0x1f;
+  if (mnl <= 0 || 20 + mnl > eldLen)
+    return false;
+
+  char raw[32];
+  int rawLen = 0;
+  for (int i = 0; i < mnl && rawLen < (int)sizeof(raw) - 1; i++) {
+    uint8_t ch = eld[20 + i];
+    if (ch == 0)
+      break;
+    raw[rawLen++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : ' ';
+  }
+  while (rawLen > 0 && raw[rawLen - 1] == ' ')
+    rawLen--;
+  int start = 0;
+  while (start < rawLen && raw[start] == ' ')
+    start++;
+  int len = rawLen - start;
+  if (len <= 0)
+    return false;
+  if ((size_t)len >= outSize)
+    len = (int)outSize - 1;
+  memcpy(outBuf, raw + start, (size_t)len);
+  outBuf[len] = '\0';
+  return true;
+}
+
+void VoodooHDADevice::applyELDMonitorNameToSlot(Widget *widget)
+{
+  if (!widget || !widget->eld || widget->eld_len < 20 || !widget->funcGroup || !widget->funcGroup->codec)
+    return;
+  char eldName[64];
+  if (!extractMonitorNameFromELD(widget->eld, widget->eld_len, eldName, sizeof(eldName)))
+    return;
+  UInt32 portType = HDA_PARAM_PIN_CAP_DP(widget->pin.cap)
+    ? kIOAudioDeviceTransportTypeDisplayPort
+    : kIOAudioDeviceTransportTypeHdmi;
+  int cad = widget->funcGroup->codec->cad;
+  int hdmiEngineCount = (mNumHDMIEngines > 16) ? 16 : mNumHDMIEngines;
+  for (int i = 0; i < hdmiEngineCount; i++) {
+    HDMIEngineSlot *slot = &mHDMIEngines[i];
+    if (!slot->engine || slot->cad != cad || slot->pinNid != widget->nid)
+      continue;
+    if (strncmp(slot->engine->mPortNameBuf, eldName, sizeof(slot->engine->mPortNameBuf)) != 0 ||
+        slot->engine->mPortType != portType) {
+      slot->engine->setPinNameForDigital(eldName, portType, 3U);
+      if ((mDeviceId & 0xffffU) == NVIDIA_VENDORID)
+        setDeviceTransportType(portType);
+      IOLog("VoodooHDA HDMI: nid=%d ELD monitor name '%s' (portType=0x%08x)\n",
+            widget->nid, eldName, (unsigned)portType);
+    }
+    break;
+  }
+}
+
 static const char *setHDMIEngineDisplayName(VoodooHDAFramebufferNotifier *notifier, VoodooHDADevice::HDMIEngineSlot *slot, bool includePin)
 {
   const char* name = "VoodooHDA";
@@ -647,6 +708,7 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	mMsgBufferPos = 0;
 	
 	mSwitchCh = false;
+	mRtd3Suspended = false;
 	mMsgBuffer = (char *) allocMem(mMsgBufferSize);
 	if (!mMsgBuffer) {
 		errorMsg("error: couldn't allocate message buffer (%ld bytes)\n", mMsgBufferSize);
@@ -707,6 +769,8 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 //	logMsg("deviceId: %08lx, subDeviceId: %08lx\n", mDeviceId, mSubDeviceId);
 
 	vendorId = mDeviceId & 0xffff;
+	if (vendorId == NVIDIA_VENDORID)
+		setDeviceTransportType(kIOAudioDeviceTransportTypeDisplayPort);
 	if (vendorId == INTEL_VENDORID)
 		mNotificationObj = installVoodooHDAMatchedNotificationHandlers();
 	if (vendorId == INTEL_VENDORID) {
@@ -1104,6 +1168,93 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
 	return result;
 }
 
+IOReturn VoodooHDADevice::rtd3MessageAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3)
+{
+	VoodooHDADevice *self = OSDynamicCast(VoodooHDADevice, owner);
+	if (!self)
+		return kIOReturnBadArgument;
+	return self->handleRtd3Message((UInt32)(uintptr_t)arg0);
+}
+
+IOReturn VoodooHDADevice::handleRtd3Message(UInt32 type)
+{
+	static const UInt32 kLhMsgNhdaRtd3WillOff = 0xe0004c40U;
+	static const UInt32 kLhMsgNhdaRtd3DidOn   = 0xe0004c41U;
+
+	if (type == kLhMsgNhdaRtd3WillOff) {
+		if (!mRtd3Suspended) {
+			int paused = 0;
+			if (audioEngines) {
+				OSCollectionIterator *iter = OSCollectionIterator::withCollection(audioEngines);
+				if (iter) {
+					IOAudioEngine *eng;
+					while ((eng = OSDynamicCast(IOAudioEngine, iter->getNextObject()))) {
+						IOAudioEngineState st = eng->getState();
+						if (st == kIOAudioEngineRunning || st == kIOAudioEngineResumed) {
+							eng->pauseAudioEngine();
+							paused++;
+						}
+					}
+					iter->release();
+				}
+			}
+			suspend();
+			mRtd3Suspended = true;
+			disableEventSources();
+			IOLog("VoodooHDA RTD3: suspended NVIDIA HDA (0x%08x, paused=%d)\n", (unsigned)mDeviceId, paused);
+		}
+		return kIOReturnSuccess;
+	}
+	if (type == kLhMsgNhdaRtd3DidOn) {
+		if (mRtd3Suspended) {
+			if (mPciNub) {
+				UInt16 cmd = mPciNub->configRead16(kIOPCIConfigCommand);
+				cmd |= (kIOPCICommandBusMaster | kIOPCICommandMemorySpace);
+				if (!mAllowMSI)
+					cmd &= ~0x0400U;
+				mPciNub->configWrite16(kIOPCIConfigCommand, cmd);
+				disablePCIeNoSnoop(NVIDIA_VENDORID);
+			}
+			mRtd3Suspended = false;
+			enableEventSources();
+			resume();
+			int resumed = 0;
+			if (audioEngines) {
+				OSCollectionIterator *iter = OSCollectionIterator::withCollection(audioEngines);
+				if (iter) {
+					IOAudioEngine *eng;
+					while ((eng = OSDynamicCast(IOAudioEngine, iter->getNextObject()))) {
+						if (eng->getState() == kIOAudioEnginePaused) {
+							eng->resumeAudioEngine();
+							resumed++;
+						}
+					}
+					iter->release();
+				}
+			}
+			IOLog("VoodooHDA RTD3: resumed NVIDIA HDA (0x%08x, resumed=%d)\n", (unsigned)mDeviceId, resumed);
+		}
+		return kIOReturnSuccess;
+	}
+	return kIOReturnUnsupported;
+}
+
+IOReturn VoodooHDADevice::message(UInt32 type, IOService *provider, void *argument)
+{
+	static const UInt32 kLhMsgNhdaRtd3WillOff = 0xe0004c40U;
+	static const UInt32 kLhMsgNhdaRtd3DidOn   = 0xe0004c41U;
+
+	if ((mDeviceId & 0xffffU) == NVIDIA_VENDORID &&
+		(type == kLhMsgNhdaRtd3WillOff || type == kLhMsgNhdaRtd3DidOn)) {
+		IOCommandGate *cg = getCommandGate();
+		if (cg)
+			return cg->runAction(rtd3MessageAction, reinterpret_cast<void *>((uintptr_t)type));
+		return handleRtd3Message(type);
+	}
+
+	return super::message(type, provider, argument);
+}
+
 IOReturn VoodooHDADevice::performPowerStateChange(IOAudioDevicePowerState oldPowerState,
 		IOAudioDevicePowerState newPowerState, __unused UInt32 *microsecondsUntilComplete)
 {
@@ -1164,6 +1315,7 @@ bool VoodooHDADevice::suspend()
 //	logMsg("Resetting controller...\n");
 	if (!resetController(false)) {
 		errorMsg("error: resetController failed\n");
+		UNLOCK();
 		return false;
 	}
 
@@ -1201,6 +1353,7 @@ bool VoodooHDADevice::resume()
 	logMsg("Resetting controller...\n");
 	if (!resetController(true)) {
 		errorMsg("error: resetController failed\n");
+		UNLOCK();
 		return false;
 	}
 
@@ -1734,10 +1887,12 @@ bool VoodooHDADevice::setupWorkloop()
 	mTimerSource->setTimeoutMS(5000);
 
 	IOService* _provider = getProvider();
+	int intrIdx = findInterruptIndex(_provider, mAllowMSI);
+	IOLog("VoodooHDA DBG: interrupt index=%d allowMSI=%d dev=0x%08x\n", intrIdx, mAllowMSI ? 1 : 0, (unsigned)mDeviceId);
 	mInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(this,
 			(IOInterruptEventAction) &VoodooHDADevice::interruptHandler,
 			(IOFilterInterruptEventSource::Filter) &VoodooHDADevice::interruptFilter,
-			_provider, findInterruptIndex(_provider, mAllowMSI));
+			_provider, intrIdx);
 	if (!mInterruptSource) {
 		errorMsg("error: couldn't allocate interrupt event source\n");
 		return false;
@@ -1809,11 +1964,11 @@ bool VoodooHDADevice::interruptFilter(OSObject *owner, __unused IOFilterInterrup
 	 */
 	device = static_cast<VoodooHDADevice*>(owner);
 #endif
-	if (!device)
+	if (!device || device->mRtd3Suspended)
 		return false;
 
 	status = *(UInt32 volatile*) ((UInt8 *) device->mRegBase + HDAC_INTSTS);
-	if (!HDA_FLAG_MATCH(status, HDAC_INTSTS_GIS))
+	if (status == 0xffffffffU || !HDA_FLAG_MATCH(status, HDAC_INTSTS_GIS))
 		return false;
 	/*
 	 * Note: If multiple stream primary interrupts take place
@@ -1867,6 +2022,8 @@ void VoodooHDADevice::handleChannelInterrupt(int channelId)
 	VoodooHDAEngine *engine;
 
 	mTotalChanInt++;
+	if (mTotalChanInt <= 3)
+		IOLog("VoodooHDA DBG: chanInt #%llu ch=%d dev=0x%08x\n", (unsigned long long)mTotalChanInt, channelId, (unsigned)mDeviceId);
 
 	engine = lookupEngine(channelId);
 	if (!engine) {
@@ -2038,6 +2195,9 @@ UInt32 VoodooHDADevice::sendCommand(UInt32 verb, nid_t cad)
 	CommandList cmdList;
 	UInt32 response = HDAC_INVALID;
 
+	if (mRtd3Suspended)
+		return HDAC_INVALID;
+
 	//assertLock(mLock, LCK_MTX_ASSERT_OWNED);
 
 	cmdList.numCommands = 1;
@@ -2063,6 +2223,8 @@ void VoodooHDADevice::sendCommands(CommandList *commands, nid_t cad)
 	int timeout;
 	int retry = 10;
 
+	if (mRtd3Suspended)
+		return;
 	if (!mCodecs[cad] || !commands || (commands->numCommands < 1))
 		return;
 
@@ -2563,6 +2725,10 @@ void VoodooHDADevice::updateHDMIEnginePresence()
             } else {
               slot->engine->mPortType = kIOAudioDeviceTransportTypeHdmi;
             }
+            if (!widget->eld || widget->eld_len < 20)
+              hdaa_eld_handler(widget);
+            if (widget->eld && widget->eld_len >= 20)
+              applyELDMonitorNameToSlot(widget);
           } else {
             IOLog("VoodooHDA ATI DBG: no such widget\n");
           }
@@ -2748,6 +2914,9 @@ int VoodooHDADevice::handleStreamInterrupt(Channel *channel)
 void VoodooHDADevice::handleInterrupt()
 {
 	UInt32 status, trigger;
+
+	if (mRtd3Suspended)
+		return;
 
 	mTotalInt++;
 	status = OSBitAndAtomic(0U, &mIntStatus);
@@ -3224,6 +3393,8 @@ int VoodooHDADevice::channelSetSpeed(Channel *channel, UInt32 reqSpeed)
 
 void VoodooHDADevice::channelStop(Channel *channel, const bool shouldLock)
 {
+	if (mRtd3Suspended)
+		return;
 	FunctionGroup *funcGroup = channel->funcGroup;
 	nid_t cad = funcGroup->codec->cad;
 
@@ -3299,6 +3470,8 @@ void VoodooHDADevice::channelStart(Channel *channel, const bool shouldLock)
 #else
 void VoodooHDADevice::channelStart(Channel *channel, const bool shouldLock)
 {
+  if (mRtd3Suspended)
+    return;
   if (shouldLock)
     LOCK();
   
@@ -3330,6 +3503,9 @@ void VoodooHDADevice::channelStart(Channel *channel, const bool shouldLock)
 int VoodooHDADevice::channelGetPosition(Channel *channel)
 {
 	UInt32 position;
+
+	if (mRtd3Suspended)
+		return 0;
 
 	LOCK();
 
@@ -3863,6 +4039,15 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 		/* === Standard HDA path (Intel, Nvidia, ATI with macOS GPU driver) === */
     logMsg("VoodooHDA HDMI: standard HDA path nid_pin=%d\n", nid_pin);
 
+		if (funcGroup->codec->vendorId == NVIDIA_VENDORID) {
+			sendCommand(HDA_CMD_SET_POWER_STATE(cad, funcGroup->nid, HDA_CMD_POWER_STATE_D0), cad);
+			sendCommand(HDA_CMD_SET_POWER_STATE(cad, dac, HDA_CMD_POWER_STATE_D0), cad);
+			sendCommand(HDA_CMD_SET_POWER_STATE(cad, nid_pin, HDA_CMD_POWER_STATE_D0), cad);
+			widgetConnectionSelect(widget_pin, (widget_pin->selconn >= 0) ? widget_pin->selconn : 0);
+			widget_pin->pin.ctrl |= HDA_CMD_SET_PIN_WIDGET_CTRL_OUT_ENABLE;
+			sendCommand(HDA_CMD_SET_PIN_WIDGET_CTRL(cad, nid_pin, widget_pin->pin.ctrl), cad);
+		}
+
 		/* Set channel mapping (standard HDA). */
 		for (int k = 0; k < 8; k++)
 			sendCommand(HDA_CMD_SET_HDMI_CHAN_SLOT(cad, nid_pin,
@@ -3924,19 +4109,21 @@ void VoodooHDADevice::streamHDMIorDPExtraSetup(Channel *channel, nid_t dac, Audi
 	    if (mask & 2U)
 			isDP_conn = (connectorType == 0x400U);
     }
-    logMsg("VoodooHDA HDMI: nid_pin=%d infoframe: eld_len=%d conn_type=%s ca=0x%02x totalchn=%d\n",
+    bool nvDpWorkaround = (funcGroup->codec->vendorId == NVIDIA_VENDORID) && isDP_conn;
+    bool useDpInfoframe = isDP_conn && !nvDpWorkaround;
+    logMsg("VoodooHDA HDMI: nid_pin=%d infoframe: eld_len=%d conn_type=%s layout=%s ca=0x%02x totalchn=%d\n",
 			  nid_pin, widget_pin->eld_len, isDP_conn ? "DP" : "HDMI",
-			  ca, totalchn);
-    
+			  useDpInfoframe ? "DP" : "HDMI", ca, totalchn);
+
     UInt8 byte1 = 0x84;
-    UInt8 byte2 = isDP_conn ? 0x1b : 0x01;
-    UInt8 byte3 = isDP_conn ? 0x44 : 0x0a;
-    
+    UInt8 byte2 = useDpInfoframe ? 0x1b : 0x01;
+    UInt8 byte3 = useDpInfoframe ? 0x44 : 0x0a;
+
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte1), cad);
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte2), cad);
     sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, byte3), cad);
 
-    if (!isDP_conn) {
+    if (!useDpInfoframe) {
         csum = 0;
         csum -= byte1 + byte2 + byte3 + (totalchn - 1) + ca;
         sendCommand(HDA_CMD_SET_HDMI_DIP_DATA(cad, nid_pin, csum), cad);

@@ -235,7 +235,8 @@ void VoodooHDADevice::probeFunction(Codec *codec, nid_t nid)
 	audioDisableUseless(funcGroup);
 	dumpMsg("Patched pins configuration:\n");
 	dumpPinConfigs(funcGroup);
-	adjustPinAssociationsForSwitching(funcGroup);
+	// Disabled to preserve 3.7.0's 4 separate audio engines (Internal Speakers, Headphones, Line In, Internal Microphone)
+	// adjustPinAssociationsForSwitching(funcGroup);
 	dumpMsg("Parsing pin associations...\n");
 	audioAssociationParse(funcGroup);
 	dumpMsg("Building AFG tree...\n");
@@ -4858,6 +4859,7 @@ void VoodooHDADevice::hdaa_eld_handler(Widget *widget)
         logMsg("HDMI ELD (standard) nid=%d: %d bytes\n", nid, stdEldLen);
         for (int i = 0; i < stdEldLen; i++)
           logMsg("  eld[%d]=0x%02x\n", i, widget->eld[i]);
+        applyELDMonitorNameToSlot(widget);
         return; /* success with standard verbs */
       }
 

@@ -33,3 +33,7 @@
 .DS_Store
 *.xcuserstate
 xcuserdata/
+out/
+build/
+*.kext/
+

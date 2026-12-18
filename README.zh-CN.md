@@ -1,0 +1,28 @@
+# VoodooHDA-Legion
+
+[English](README.md)
+
+面向联想拯救者 Legion Pro 5（`16IAX10`）macOS 26.7.3（`x86_64`）的 **VoodooHDA 3.7.6** 修改版，用于补全 RTX 5070 DisplayPort/HDMI 音频（`10de:22eb`）与内置扬声器调音。
+
+上游仓库：[CloverHackyColor/VoodooHDA](https://github.com/CloverHackyColor/VoodooHDA)。仅包含源码与构建脚本，不附带预编译 `.kext`。
+
+## 相对上游的改动
+
+- 设置 `IOAudioStreamTerminalType = 1538` 并解析 HDA ELD 显示器名称，使系统声音输出显示为外接显示器名字与 `DisplayPort` 图标。
+- 在 **AppleAudioClip.cpp** 增加 64 位软音量与静音缩放，解决 NVIDIA DP 端点无硬件音量调节导致系统音量条与静音不可用的问题。
+- 对接 [LegionHybrid 0.4.2](https://github.com/KSLengYu/LegionHybrid) 的 `NHDA@0,1` RTD3 挂起与恢复消息（`0xe0004c40` / `0xe0004c41`）。
+- 在 **tranc/LegionHarmanFIR.h** 加入 256 阶 FIR 滤波器（源自联想官方 `17AA8033_InternalSpeakers.nsx` 配置，作用在 `48000 Hz` 内置扬声器输出路径）。
+
+## 编译
+
+需要 CommandLineTools 或 Xcode macOS SDK（默认 `MacOSX15.4.sdk` 或 `xcrun --sdk macosx --show-sdk-path`）：
+
+```bash
+bash build-mac.sh
+```
+
+编译产物位于 **out/VoodooHDA.kext**。
+
+## 安装
+
+将 **out/VoodooHDA.kext** 拷入 `/Library/Extensions/VoodooHDA.kext`（`root:wheel`），使用 `kmutil create` 重建 `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` 并重启生效。

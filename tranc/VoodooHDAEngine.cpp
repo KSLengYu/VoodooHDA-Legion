@@ -6,8 +6,10 @@
 #include "Verbs.h"
 #include "OssCompat.h"
 #include "Tables.h"
+#include "LegionHarmanFIR.h"
 
 #include <libkern/version.h>
+#include <sys/sysctl.h>
 #include <IOKit/audio/IOAudioDefines.h>
 #include <IOKit/audio/IOAudioPort.h>
 #include <IOKit/audio/IOAudioSelectorControl.h>
@@ -21,6 +23,60 @@
 
 #define super IOAudioEngine
 OSDefineMetaClassAndStructors(VoodooHDAEngine, IOAudioEngine)
+
+int gVoodooHarmanDspEnable = 1;
+int gVoodooHarmanDspGain = 85;
+static bool gHarmanSysctlRegistered = false;
+
+static const float kSoftVolGain[101] = {
+	0.0000000f, 0.0042073f, 0.0044463f, 0.0046989f, 0.0049659f, 0.0052481f, 0.0055463f, 0.0058614f, 0.0061944f, 0.0065464f,
+	0.0069183f, 0.0073114f, 0.0077268f, 0.0081658f, 0.0086298f, 0.0091201f, 0.0096383f, 0.0101859f, 0.0107647f, 0.0113763f,
+	0.0120226f, 0.0127057f, 0.0134276f, 0.0141906f, 0.0149968f, 0.0158489f, 0.0167494f, 0.0177011f, 0.0187068f, 0.0197697f,
+	0.0208930f, 0.0220800f, 0.0233346f, 0.0246604f, 0.0260615f, 0.0275423f, 0.0291072f, 0.0307610f, 0.0325087f, 0.0343558f,
+	0.0363078f, 0.0383707f, 0.0405509f, 0.0428549f, 0.0452898f, 0.0478630f, 0.0505825f, 0.0534564f, 0.0564937f, 0.0597035f,
+	0.0630957f, 0.0666807f, 0.0704693f, 0.0744732f, 0.0787046f, 0.0831764f, 0.0879023f, 0.0928966f, 0.0981748f, 0.1037528f,
+	0.1096478f, 0.1158777f, 0.1224616f, 0.1294196f, 0.1367729f, 0.1445440f, 0.1527566f, 0.1614359f, 0.1706082f, 0.1803018f,
+	0.1905461f, 0.2013724f, 0.2128139f, 0.2249055f, 0.2376840f, 0.2511886f, 0.2654606f, 0.2805434f, 0.2964831f, 0.3133286f,
+	0.3311311f, 0.3499452f, 0.3698282f, 0.3908409f, 0.4130475f, 0.4365158f, 0.4613176f, 0.4875285f, 0.5152286f, 0.5445027f,
+	0.5754399f, 0.6081350f, 0.6426877f, 0.6792036f, 0.7177943f, 0.7585776f, 0.8016781f, 0.8472274f, 0.8953648f, 0.9462372f,
+	1.0000000f
+};
+
+static bool hasSubstr(const char *hay, const char *needle)
+{
+	if (!hay || !needle) return false;
+	size_t nlen = strlen(needle);
+	if (nlen == 0) return true;
+	for (const char *p = hay; *p; ++p) {
+		if (strncmp(p, needle, nlen) == 0)
+			return true;
+	}
+	return false;
+}
+
+static int harmanSysctlInt(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	int v = *static_cast<int *>(arg1);
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr)
+		return err;
+	if (arg1 == &gVoodooHarmanDspEnable) {
+		if (v != 0 && v != 1)
+			return EINVAL;
+	} else if (arg1 == &gVoodooHarmanDspGain) {
+		if (v < 20 || v > 150)
+			return EINVAL;
+	}
+	*static_cast<int *>(arg1) = v;
+	return 0;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, voodoohda_dsp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            &gVoodooHarmanDspEnable, 0, harmanSysctlInt, "I",
+            "1 = enable Legion Pro 5 HARMAN speaker DSP, 0 = bypass");
+SYSCTL_PROC(_debug, OID_AUTO, voodoohda_dsp_gain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            &gVoodooHarmanDspGain, 0, harmanSysctlInt, "I",
+            "Legion Pro 5 HARMAN DSP makeup gain percent (20..150)");
 
 #define SAMPLE_CHANNELS		2	// forced stereo quirk is always enabled
 
@@ -68,6 +124,8 @@ bool VoodooHDAEngine::initWithChannel(Channel *channel)
 		goto done;
 
 	mChannel = channel;
+	mIsInternalSpeaker = false;
+	resetSpeakerDsp();
 
 	result = true;
 done:
@@ -129,6 +187,7 @@ UInt32 selectionAndDirectionToTerminalType(UInt32 selection, IOAudioStreamDirect
 			return EXTERNAL_SPDIF_INTERFACE;
 		case kIOAudioSelectorControlSelectionValueExternalMicrophone:
 			return INPUT_DESKTOP_MICROPHONE;
+		case kIOAudioDeviceTransportTypeDisplayPort:
 		case kIOAudioDeviceTransportTypeHdmi:
 			return EXTERNAL_DIGITAL_AUDIO_INTERFACE;
 	}
@@ -387,6 +446,10 @@ bool VoodooHDAEngine::initHardware(IOService *provider)
 		goto done;
 	}
 	emptyStream = true;
+	mUseSoftVolume = false;
+	mSoftMuted = false;
+	mSoftGainL = 1.0f;
+	mSoftGainR = 1.0f;
 	if (!createAudioControls()) {
 		errorMsg("error: createAudioControls failed\n");
 		goto done;
@@ -395,6 +458,14 @@ bool VoodooHDAEngine::initHardware(IOService *provider)
 	mChannel->noiseLevel = mDevice->noiseLevel;
 	mChannel->useStereo  = mDevice->useStereo;
 	mChannel->StereoBase = mDevice->StereoBase;
+
+	if (!gHarmanSysctlRegistered) {
+		sysctl_register_oid(&sysctl__debug_voodoohda_dsp);
+		sysctl_register_oid(&sysctl__debug_voodoohda_dsp_gain);
+		gHarmanSysctlRegistered = true;
+	}
+	mIsInternalSpeaker = false;
+	updateHarmanDspTarget();
 	
 	result = true;
 done:
@@ -728,10 +799,99 @@ int VoodooHDAEngine::getEngineId()
 
 IOReturn VoodooHDAEngine::performAudioEngineStart()
 {
+	resetSpeakerDsp();
 	takeTimeStamp(false);
 	mDevice->channelStart(mChannel);
 
 	return kIOReturnSuccess;
+}
+
+void VoodooHDAEngine::updateHarmanDspTarget()
+{
+	bool want = false;
+	if (mChannel && mChannel->funcGroup &&
+	    mChannel->funcGroup->nodeType == HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO &&
+	    getEngineDirection() == kIOAudioStreamDirectionOutput &&
+	    mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital == 0 &&
+	    mPortName && hasSubstr(mPortName, "Speaker") &&
+	    !hasSubstr(mPortName, "External") && !hasSubstr(mPortName, "Line")) {
+		want = true;
+	}
+	if (want != mIsInternalSpeaker) {
+		mIsInternalSpeaker = want;
+		resetSpeakerDsp();
+		IOLog("VoodooHDA HarmanDSP: %s on engine %p (%s)\n",
+		      want ? "armed" : "disarmed", this, mPortName ? mPortName : "(null)");
+	}
+}
+
+void VoodooHDAEngine::resetSpeakerDsp()
+{
+	bzero(mDspHist, sizeof(mDspHist));
+	mDspPos = 0;
+	mDspEnv = 0.0f;
+	mDspExpectedFrame = 0;
+}
+
+void VoodooHDAEngine::processSpeakerDsp(const float *inInterleaved, float *outInterleaved, UInt32 numFrames)
+{
+	int gainPct = gVoodooHarmanDspGain;
+	if (gainPct < 20) gainPct = 20;
+	if (gainPct > 150) gainPct = 150;
+	const float gain = (float)gainPct * 0.01f;
+	const float *fir = kLegionHarmanFir;
+	UInt32 pos = mDspPos;
+	float env = mDspEnv;
+
+	for (UInt32 n = 0; n < numFrames; ++n) {
+		mDspHist[0][pos] = inInterleaved[n * 2];
+		mDspHist[1][pos] = inInterleaved[n * 2 + 1];
+
+		float accL = 0.0f;
+		float accR = 0.0f;
+		UInt32 k = 0;
+		for (SInt32 idx = (SInt32)pos; idx >= 0; --idx, ++k) {
+			const float c = fir[k];
+			accL += mDspHist[0][idx] * c;
+			accR += mDspHist[1][idx] * c;
+		}
+		for (SInt32 idx = LEGION_HARMAN_FIR_TAPS - 1; k < LEGION_HARMAN_FIR_TAPS; --idx, ++k) {
+			const float c = fir[k];
+			accL += mDspHist[0][idx] * c;
+			accR += mDspHist[1][idx] * c;
+		}
+		pos = (pos + 1) & (LEGION_HARMAN_FIR_TAPS - 1);
+
+		float yL = accL * gain;
+		float yR = accR * gain;
+		float absL = (yL < 0.0f) ? -yL : yL;
+		float absR = (yR < 0.0f) ? -yR : yR;
+		float peak = (absL > absR) ? absL : absR;
+
+		if (peak > env)
+			env = 0.25f * env + 0.75f * peak;
+		else
+			env = 0.9994f * env + 0.0006f * peak;
+
+		if (env > 0.85f) {
+			float excess = env - 0.85f;
+			float target = 0.85f + (0.14f * excess) / (0.14f + excess);
+			float sc = target / env;
+			yL *= sc;
+			yR *= sc;
+		}
+
+		if (yL > 0.995f) yL = 0.995f;
+		else if (yL < -0.995f) yL = -0.995f;
+		if (yR > 0.995f) yR = 0.995f;
+		else if (yR < -0.995f) yR = -0.995f;
+
+		outInterleaved[n * 2] = yL;
+		outInterleaved[n * 2 + 1] = yR;
+	}
+
+	mDspPos = pos;
+	mDspEnv = env;
 }
 
 IOReturn VoodooHDAEngine::performAudioEngineStop()
@@ -890,6 +1050,42 @@ bool VoodooHDAEngine::createAudioControls()
 	idupper = mChannel->streamId << 16;
 
 	if (mChannel->funcGroup->audio.assocs[mChannel->assocNum].digital) {
+		if (direction == kIOAudioStreamDirectionOutput) {
+			mUseSoftVolume = true;
+			mSoftMuted = false;
+			mSoftGainL = 1.0f;
+			mSoftGainR = 1.0f;
+			oldOutVolumeLeft = 100;
+			oldOutVolumeRight = 100;
+			minDb = static_cast<IOFixed>(static_cast<unsigned>(-48) << 16);
+			maxDb = 0;
+
+			control = IOAudioLevelControl::createVolumeControl(100, 0, 100, minDb, maxDb,
+															   kIOAudioControlChannelIDDefaultLeft,
+															   kIOAudioControlChannelNameLeft,
+															   idupper | 0U, usage);
+			if (!control) {
+				errorMsg("error: createVolumeControl failed\n");
+				goto Done;
+			}
+			control->setValueChangeHandler((IOAudioControl::IntValueChangeHandler)volumeChangeHandler, this);
+			this->addDefaultAudioControl(control);
+			control->release();
+
+			control = IOAudioLevelControl::createVolumeControl(100, 0, 100, minDb, maxDb,
+															   kIOAudioControlChannelIDDefaultRight,
+															   kIOAudioControlChannelNameRight,
+															   idupper | 1U, usage);
+			if (!control) {
+				errorMsg("error: createVolumeControl failed\n");
+				goto Done;
+			}
+			control->setValueChangeHandler((IOAudioControl::IntValueChangeHandler)volumeChangeHandler, this);
+			this->addDefaultAudioControl(control);
+			control->release();
+
+			goto createMuteControl;
+		}
 		/*
 		 * Some digital pin complexes have mute control
 		 */
@@ -1001,6 +1197,7 @@ void VoodooHDAEngine::setPinName(UInt32 pinConfig, const char* name)
 	setDescription(name);
 	if(mSelControl == 0) {
 		completeConfigurationChange();
+		updateHarmanDspTarget();
 		return;
 	}
 	
@@ -1008,6 +1205,7 @@ void VoodooHDAEngine::setPinName(UInt32 pinConfig, const char* name)
 	mSelControl->addAvailableSelection(mPortType, name);
 	mSelControl->setValue(mPortType);
 	completeConfigurationChange();
+	updateHarmanDspTarget();
 }
 
 void VoodooHDAEngine::setPinNameForDigital(const char* name, UInt32 portType, UInt32 mask)
@@ -1016,8 +1214,10 @@ void VoodooHDAEngine::setPinNameForDigital(const char* name, UInt32 portType, UI
 		return;
 	if (!isRegistered) {
 		if ((mask & 1U) && name) {
-			if (name != &mPortNameBuf[0])
+			if (name != &mPortNameBuf[0]) {
 				strncpy(&mPortNameBuf[0], name, sizeof mPortNameBuf);
+				mPortNameBuf[sizeof(mPortNameBuf) - 1] = '\0';
+			}
 			mPortName = &mPortNameBuf[0];
 		}
 		if (mask & 2U)
@@ -1026,8 +1226,10 @@ void VoodooHDAEngine::setPinNameForDigital(const char* name, UInt32 portType, UI
 	}
 	beginConfigurationChange();
 	if ((mask & 1U) && name) {
-		if (name != &mPortNameBuf[0])
+		if (name != &mPortNameBuf[0]) {
 			strncpy(&mPortNameBuf[0], name, sizeof mPortNameBuf);
+			mPortNameBuf[sizeof(mPortNameBuf) - 1] = '\0';
+		}
 		mPortName = &mPortNameBuf[0];
 		setDescription(mPortName);
 	}
@@ -1038,6 +1240,9 @@ void VoodooHDAEngine::setPinNameForDigital(const char* name, UInt32 portType, UI
 			mSelControl->removeAvailableSelection(previousPortType);
 			mSelControl->addAvailableSelection(mPortType, mPortName);
 			mSelControl->setValue(mPortType);
+		}
+		if (mStream) {
+			mStream->setTerminalType(selectionAndDirectionToTerminalType(mPortType, getEngineDirection()));
 		}
 	}
 	completeConfigurationChange();
@@ -1063,6 +1268,23 @@ IOReturn VoodooHDAEngine::volumeChanged(IOAudioControl *volumeControl, SInt32 ol
 		errorMsg("VoodooHDAEngine[%p]::volumeChanged(%p, %ld, %ld)\n", this, volumeControl, (long int)oldValue, (long int)newValue);
 
 	if (volumeControl) {
+		if (mUseSoftVolume) {
+			int v = static_cast<int>(newValue);
+			if (v < 0) v = 0;
+			if (v > 100) v = 100;
+			UInt32 chId = volumeControl->getChannelID();
+			if (chId == 1) {
+				oldOutVolumeLeft = static_cast<UInt32>(v);
+				mSoftGainL = kSoftVolGain[v];
+			} else if (chId == 2) {
+				oldOutVolumeRight = static_cast<UInt32>(v);
+				mSoftGainR = kSoftVolGain[v];
+			} else {
+				oldOutVolumeLeft = oldOutVolumeRight = static_cast<UInt32>(v);
+				mSoftGainL = mSoftGainR = kSoftVolGain[v];
+			}
+			return kIOReturnSuccess;
+		}
 
 		int ossDev = ( getEngineDirection() == kIOAudioStreamDirectionOutput) ? SOUND_MIXER_VOLUME:
 		SOUND_MIXER_MIC;
@@ -1129,6 +1351,11 @@ IOReturn VoodooHDAEngine::muteChanged(IOAudioControl *muteControl, SInt32 oldVal
 {
 	if(mVerbose >2)
 		errorMsg("VoodooHDAEngine[%p]::outputMuteChanged(%p, %ld, %ld)\n", this, muteControl, (long int)oldValue, (long int)newValue);
+
+	if (mUseSoftVolume) {
+		mSoftMuted = (newValue != 0);
+		return kIOReturnSuccess;
+	}
     
 	int ossDev = ( getEngineDirection() == kIOAudioStreamDirectionOutput) ? SOUND_MIXER_VOLUME:
 																			SOUND_MIXER_MIC;

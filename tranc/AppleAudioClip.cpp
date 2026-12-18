@@ -3826,6 +3826,135 @@ IOReturn VoodooHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
 			if (streamFormat->fBitDepth < streamFormat->fBitWidth) {
 				noiseMask <<= (streamFormat->fBitWidth - streamFormat->fBitDepth);
 			}
+
+			if (gVoodooHarmanDspEnable && mIsInternalSpeaker &&
+			    streamFormat->fNumChannels == 2 && nativeEndianInts &&
+			    (streamFormat->fBitWidth == 16 || streamFormat->fBitWidth == 20 ||
+			     streamFormat->fBitWidth == 24 || streamFormat->fBitWidth == 32)) {
+				if (firstSampleFrame != mDspExpectedFrame && firstSampleFrame != 0)
+					resetSpeakerDsp();
+				mDspExpectedFrame = (mNumSampleFrames > 0)
+				    ? ((firstSampleFrame + numSampleFrames) % mNumSampleFrames)
+				    : (firstSampleFrame + numSampleFrames);
+
+				Float32 dspBlock[512];
+				UInt32 doneFrames = 0;
+				while (doneFrames < numSampleFrames) {
+					UInt32 chunkFrames = numSampleFrames - doneFrames;
+					if (chunkFrames > 256)
+						chunkFrames = 256;
+					UInt32 chunkSamples = chunkFrames * 2;
+					UInt32 sampleOffset = firstSample + doneFrames * 2;
+					processSpeakerDsp(floatMixBuf + doneFrames * 2, dspBlock, chunkFrames);
+
+					switch (streamFormat->fBitWidth) {
+						case 16: {
+							SInt16 *out16 = ((SInt16 *)sampleBuf) + sampleOffset;
+#if !defined(TIGER) && !defined(NO_SSE2)
+							if (SSE2)
+								Float32ToNativeInt16(dspBlock, out16, chunkSamples);
+							else
+#endif
+								ClipFloat32ToSInt16LE_4(dspBlock, out16, chunkSamples);
+							if ((noiseMask & 0xFFFFU) != 0xFFFFU)
+								for (UInt32 i = 0; i < chunkSamples; i++)
+									out16[i] &= static_cast<SInt16>(noiseMask);
+							break;
+						}
+						case 20:
+						case 24: {
+							UInt8 *out24 = ((UInt8 *)sampleBuf) + (sampleOffset * 3);
+#if !defined(TIGER) && !defined(NO_SSE2)
+							if (SSE2)
+								Float32ToNativeInt24(dspBlock, out24, chunkSamples);
+							else
+#endif
+								ClipFloat32ToSInt24LE_8(dspBlock, (SInt32 *)out24, chunkSamples);
+							break;
+						}
+						case 32: {
+							SInt32 *out32 = ((SInt32 *)sampleBuf) + sampleOffset;
+#if !defined(TIGER) && !defined(NO_SSE2)
+							if (SSE2)
+								Float32ToNativeInt32(dspBlock, out32, chunkSamples);
+							else
+#endif
+								ClipFloat32ToSInt32LE_4(dspBlock, out32, chunkSamples);
+							if (noiseMask != ~0U)
+								for (UInt32 i = 0; i < chunkSamples; i++)
+									out32[i] &= static_cast<SInt32>(noiseMask);
+							break;
+						}
+					}
+					doneFrames += chunkFrames;
+				}
+				return kIOReturnSuccess;
+			}
+			if (mUseSoftVolume && (mSoftMuted || mSoftGainL != 1.0f || mSoftGainR != 1.0f) &&
+			    nativeEndianInts && streamFormat->fNumChannels > 0 && streamFormat->fNumChannels <= 8 &&
+			    (streamFormat->fBitWidth == 16 || streamFormat->fBitWidth == 20 ||
+			     streamFormat->fBitWidth == 24 || streamFormat->fBitWidth == 32)) {
+				const UInt32 nCh = streamFormat->fNumChannels;
+				const UInt32 maxChunkFrames = 512U / nCh;
+				const float gL = mSoftMuted ? 0.0f : mSoftGainL;
+				const float gR = mSoftMuted ? 0.0f : mSoftGainR;
+				Float32 volBlock[512];
+				UInt32 doneFrames = 0;
+				while (doneFrames < numSampleFrames) {
+					UInt32 chunkFrames = numSampleFrames - doneFrames;
+					if (chunkFrames > maxChunkFrames)
+						chunkFrames = maxChunkFrames;
+					const UInt32 chunkSamples = chunkFrames * nCh;
+					const UInt32 sampleOffset = firstSample + doneFrames * nCh;
+					const Float32 *src = floatMixBuf + doneFrames * nCh;
+					for (UInt32 f = 0; f < chunkFrames; f++) {
+						const UInt32 baseIdx = f * nCh;
+						for (UInt32 c = 0; c < nCh; c++)
+							volBlock[baseIdx + c] = src[baseIdx + c] * ((c == 0) ? gL : gR);
+					}
+					switch (streamFormat->fBitWidth) {
+						case 16: {
+							SInt16 *out16 = ((SInt16 *)sampleBuf) + sampleOffset;
+#if !defined(TIGER) && !defined(NO_SSE2)
+							if (SSE2)
+								Float32ToNativeInt16(volBlock, out16, chunkSamples);
+							else
+#endif
+								ClipFloat32ToSInt16LE_4(volBlock, out16, chunkSamples);
+							if ((noiseMask & 0xFFFFU) != 0xFFFFU)
+								for (UInt32 i = 0; i < chunkSamples; i++)
+									out16[i] &= static_cast<SInt16>(noiseMask);
+							break;
+						}
+						case 20:
+						case 24: {
+							UInt8 *out24 = ((UInt8 *)sampleBuf) + (sampleOffset * 3);
+#if !defined(TIGER) && !defined(NO_SSE2)
+							if (SSE2)
+								Float32ToNativeInt24(volBlock, out24, chunkSamples);
+							else
+#endif
+								ClipFloat32ToSInt24LE_8(volBlock, (SInt32 *)out24, chunkSamples);
+							break;
+						}
+						case 32: {
+							SInt32 *out32 = ((SInt32 *)sampleBuf) + sampleOffset;
+#if !defined(TIGER) && !defined(NO_SSE2)
+							if (SSE2)
+								Float32ToNativeInt32(volBlock, out32, chunkSamples);
+							else
+#endif
+								ClipFloat32ToSInt32LE_4(volBlock, out32, chunkSamples);
+							if (noiseMask != ~0U)
+								for (UInt32 i = 0; i < chunkSamples; i++)
+									out32[i] &= static_cast<SInt32>(noiseMask);
+							break;
+						}
+					}
+					doneFrames += chunkFrames;
+				}
+				return kIOReturnSuccess;
+			}
 			switch (streamFormat->fBitWidth) {
 				case 8:
 					theOutputBufferSInt8 = ((SInt8*)sampleBuf) + firstSample;				
