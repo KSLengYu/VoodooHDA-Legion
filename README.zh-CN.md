@@ -13,6 +13,11 @@
 - 对接 [LegionHybrid 0.4.2](https://github.com/KSLengYu/LegionHybrid) 的 `NHDA@0,1` RTD3 挂起与恢复消息（`0xe0004c40` / `0xe0004c41`）。
 - 在 **tranc/LegionHarmanFIR.h** 加入 256 阶 FIR 滤波器（源自联想官方 `17AA8033_InternalSpeakers.nsx` 配置，作用在 `48000 Hz` 内置扬声器输出路径）。
 
+## 实机测试结果
+
+- RTX 5070 DP 音频（`LG ULTRAGEAR`、`nid=5`、`48000 Hz`、`IOAudioStreamTerminalType = 1538`、软音量与静音）冷启动及 `nhdamsg off/on` 挂起恢复播放通过。
+- `D0` 下物理拔插 DP 线通过：插回自动收到 `unsol tag=HDMI` 重读 ELD（`nid=5 presence=1 ELD_VALID=1`），`LG ULTRAGEAR` 保持 `48000 Hz` 默认输出且声音播放正常。
+
 ## 编译
 
 需要 CommandLineTools 或 Xcode macOS SDK（默认 `MacOSX15.4.sdk` 或 `xcrun --sdk macosx --show-sdk-path`）：

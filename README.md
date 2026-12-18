@@ -1,126 +1,33 @@
-[![Version](https://img.shields.io/github/v/tag/CloverHackyColor/VoodooHDA?style=flat&label=Downloads)](https://github.com/CloverHackyColor/VoodooHDA/releases)
+# VoodooHDA-Legion
 
-VoodooHDA
-========
+[中文](README.zh-CN.md)
 
-VoodooHDA is an open source audio driver for macOS based on the FreeBSD snd_hda driver.
-A replacement for AppleHDA.kext on Hackintosh machines — analog and HDMI audio.
+Modified **VoodooHDA 3.7.6** fork for Lenovo Legion Pro 5 (`16IAX10`) running macOS 26.7.3 (`x86_64`), targeting NVIDIA RTX 5070 DisplayPort/HDMI audio (`10de:22eb`) and Realtek ALC287 built-in speaker tuning.
 
-### Compilation.
-If you are using systems up to Catalina then open project 
-tranc/VoodooHDA.xcodeproj
+Upstream repository: [CloverHackyColor/VoodooHDA](https://github.com/CloverHackyColor/VoodooHDA). Source and build script only; no prebuilt `.kext` binaries are included.
 
-For systems BigSur and up you have to download the project VoodooHDA
-also download MacKernelSDK
+## Changes over upstream
 
-    git clone https://github.com/joevt/MacKernelSDK.git
+- Set `IOAudioStreamTerminalType = 1538` (`DisplayPort`) and parsed monitor names from HDA ELD so macOS Sound shows the DisplayPort monitor icon and name (`LG ULTRAGEAR`).
+- Added 64-bit software volume/mute scaling (`AppleAudioClip.cpp`) so CoreAudio volume and mute sliders work on NVIDIA DP endpoints without hardware pin-amp support.
+- Added [LegionHybrid 0.4.2](https://github.com/KSLengYu/LegionHybrid) `NHDA@0,1` RTD3 suspend/resume notification handling (`0xe0004c40` / `0xe0004c41`).
+- Added a 256-tap linear-phase FIR filter (`tranc/LegionHarmanFIR.h`, converted from Lenovo `17AA8033_InternalSpeakers.nsx`) on built-in speaker playback (`48000 Hz`).
 
-(this is tested version)
-and make a symlink into project
+## Tested setup
 
-    cd /path_to/VoodooHDA/
-    ln -s /path_to/MacKernelSDK MacKernelSDK
+- Cold-boot and `nhdamsg off/on` RTD3 suspend/resume playback passed on RTX 5070 DP (`LG ULTRAGEAR`, `nid=5`, `48000 Hz`, `IOAudioStreamTerminalType = 1538`, software volume/mute).
+- Physical DP unplug/replug in `D0` passed: replugging triggers `unsol tag=HDMI`, re-reads ELD (`nid=5 presence=1 ELD_VALID=1`), keeps `LG ULTRAGEAR` as the default `48000 Hz` output, and resumes playback.
 
-open project
-tranc/VoodooHDA_BS.xcodeproj
-and compile
+## Build
 
-download VoodooHDA.prefPane
-1. go to the Release302 of my Release
-2. download VoodooHDA.prefPane.zip
-3. after downloading, extract it
+Requires CommandLineTools or Xcode macOS SDK (`MacOSX15.4.sdk` or active `xcrun --sdk macosx --show-sdk-path`):
 
----
+```bash
+bash build-mac.sh
+```
 
-## NEW in VoodooHDA  — Bootloader injection without any workaround
+Output is written to **out/VoodooHDA.kext**.
 
-Apple's complete IOAudioFamily source code (v740.1) is now compiled directly INTO
-VoodooHDA.kext (see the IOAudioFamily/ folder — APSL 1.1 license notice included).
+## Install
 
-The original VoodooHDA depended on the external IOAudioFamily.kext — which is NOT in
-the boot kernel collection since macOS Big Sur (11). That is why bootloader injection
-failed since 2020 with:
-
-    OC, Clover: Prelinked injection VoodooHDA.kext () - Invalid Parameter
-
-With the family embedded, VoodooHDA's only dependencies are kernel KPIs + IOPCIFamily
-(which always exist at boot) — exactly like AppleALC.
-
-Result: ONE kext, injected directly from the bootloader, on macOS 11 to 26.
-
-### What changed vs the original
-
-- Added: IOAudioFamily/ — Apple's IOAudioFamily 740.1 sources compiled into the target
-- Changed: OSBundleLibraries reduced to IOPCIFamily + kernel KPIs
-  (IOAudioFamily and IOGraphicsFamily dependencies removed)
-- Changed: VoodooHDA personality IOProbeScore = 99000 (deterministic HDEF claim)
-- Fixed: 10+ family source files — compat macros restored
-  (IOMallocType / IOFreeType / require — removed from modern SDK headers)
-- Removed: IOGraphicsFamily dependency (framebuffer notifier call neutralized —
-  HDMI pipe auto-activation feature is not in V-3.7.0x )
-
-### V-3.7.0x — Installation (OpenCore / Clover)
-
-1. Exclude other Audio kexts (AppleALC, etc.)
-2. Copy VoodooHDA.kext to EFI/OC/Kexts/ (or EFI/CLOVER/kexts/Other/)
-3. OpenCore: config.plist -> Kernel -> Add -> one entry:
-
-       BundlePath:     VoodooHDA.kext
-       PlistPath:      Contents/Info.plist
-       ExecutablePath: Contents/MacOS/VoodooHDA
-       Enabled:        YES
-
-4. No other steps. No SIP changes — works with SIP fully enabled
-   (verified: macOS Tahoe 26.7.1, OpenCore 1.0.7, csr-active-config = 00000000).
-5. Reboot.
-
-
-### V-3.7.0x — Known limits
-
-- Audio output still depends on codec support — the same per-machine lottery
-  as every VoodooHDA version (some codecs work, some don't)
-- HDMI pipe auto-activation (IOGraphicsFamily feature) is not present in 3.7.0x
-- The prefPane settings apply as usual (e.g. VoodooHDAEnableVolumeChangeFix)
-
----
-
-## Installation (classic — /Library/Extensions, all macOS versions)
-
-1. Exclude other Audio kexts
-2. Set SIP disable kext or just 
-
-    sudo nvram csr-active-config=0xA85
-
-3. Reboot
-4.
-
-    sudo cp -R /path_to/VoodooHDA.kext /Library/Extensions/
-    sudo cp -R /path_to/VoodooHDA.prefPane /Library/PreferencePanes/
-
-5. Wait while the system saids that the kext must be approved
-6. Go to System Settings and approve the kext.
-7. Reboot.
-8. Enjoy your favorite music.
-
----
-
-## Which method to choose?
-
-| Method | macOS | Steps | SIP |
-|---|---|---|---|
-| V-3.7.0x — Bootloader injection | 11 - 26 | Copy kext + one OC entry | Full SIP works |
-| Classic — /Library/Extensions | all | Copy + approve | Lowered (0xA85) |
-
----
-
-### Fix for Mic is showing but not getting any input (AMD/Intel)
-
-1. Go to the System Settings>VoodooHDA.
-2. Then select your microphone.
-3. Set the IMix & Speaker slider to maximum.
-Mic should work.
-
-## Credits
-
-- Slice, Zenith432, AutumnRain — developer
-- chris1111 — Bootloader injection
+Install **out/VoodooHDA.kext** to `/Library/Extensions/VoodooHDA.kext` (`root:wheel`), rebuild `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` with `kmutil create`, approve in System Settings if prompted, and reboot.
