@@ -10,7 +10,7 @@ Upstream repository: [CloverHackyColor/VoodooHDA](https://github.com/CloverHacky
 
 - Set `IOAudioStreamTerminalType = 1538` (`DisplayPort`) and parsed monitor names from HDA ELD so macOS Sound shows the DisplayPort monitor icon and name (`LG ULTRAGEAR`).
 - Added 64-bit software volume/mute scaling (`AppleAudioClip.cpp`) so CoreAudio volume and mute sliders work on NVIDIA DP endpoints without hardware pin-amp support.
-- Added [LegionHybrid 0.4.2](https://github.com/KSLengYu/LegionHybrid) `NHDA@0,1` RTD3 suspend/resume notification handling (`0xe0004c40` / `0xe0004c41`).
+- Added [LegionHybrid 0.4.2+](https://github.com/KSLengYu/LegionHybrid) `NHDA@0,1` RTD3 suspend/resume notification handling (`0xe0004c40` / `0xe0004c41`).
 - Added a 256-tap linear-phase FIR filter (`tranc/LegionHarmanFIR.h`, converted from Lenovo `17AA8033_InternalSpeakers.nsx`) on built-in speaker playback (`48000 Hz`).
 
 ## Tested setup
@@ -18,6 +18,7 @@ Upstream repository: [CloverHackyColor/VoodooHDA](https://github.com/CloverHacky
 - Cold-boot and `nhdamsg off/on` RTD3 suspend/resume playback passed on RTX 5070 DP (`LG ULTRAGEAR`, `nid=5`, `48000 Hz`, `IOAudioStreamTerminalType = 1538`, software volume/mute).
 - Physical DP unplug/replug in `D0` passed: replugging triggers `unsol tag=HDMI`, re-reads ELD (`nid=5 presence=1 ELD_VALID=1`), keeps `LG ULTRAGEAR` as the default `48000 Hz` output, and resumes playback.
 - Physical DP unplug/replug across full `0 W D3cold -> D0` passed: after `60 s` idle RTD3 power-off (`VoodooHDA RTD3: suspended NVIDIA HDA (0x22eb10de)`, `NHDA` PMCSR `D3`), replugging woke the GPU in `519 ms` (`0xe0004c41 -> 0x0`, `VoodooHDADevice::resume`), re-read the 95-byte ELD (`nid=5 presence=1 ELD_VALID=1`), kept `LG ULTRAGEAR` at `48000 Hz` DisplayPort output, and resumed normal playback.
+- Hybrid ACPI S3 sleep/wake passed (2026-12-18 with `LegionHybrid` + `xeintelfbsleep=1`): unplugged `0 W D3cold` S3 -> plug DP cable while asleep -> wake (`525 ms` `D3cold -> D0`), re-read 95-byte ELD, and verified `48000 Hz` playback.
 
 ## Build
 
