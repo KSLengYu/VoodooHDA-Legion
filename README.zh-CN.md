@@ -10,7 +10,7 @@
 
 - 设置 `IOAudioStreamTerminalType = 1538` 并解析 HDA ELD 显示器名称，使系统声音输出显示为外接显示器名字与 `DisplayPort` 图标。
 - 在 **AppleAudioClip.cpp** 增加 64 位软音量与静音缩放，解决 NVIDIA DP 端点无硬件音量调节导致系统音量条与静音不可用的问题。
-- 对接 [LegionHybrid 0.4.2+](https://github.com/KSLengYu/LegionHybrid) 的 `NHDA@0,1` RTD3 挂起与恢复消息（`0xe0004c40` / `0xe0004c41`）。
+- 对接 [LegionHybrid 0.4.2+](https://github.com/KSLengYu/LYLegionHybrid) 的 `NHDA@0,1` RTD3 挂起与恢复消息（`0xe0004c40` / `0xe0004c41`）。
 - 在 **tranc/LegionHarmanFIR.h** 加入 256 阶 FIR 滤波器（系数提取自联想官方 Windows Nahimic/HARMAN 配置 `17AA8033_InternalSpeakers.nsx`，属厂商调音数据，不包含在 BSD 2-Clause 授权范围内，作用在 `48000 Hz` 内置扬声器输出路径）。
 
 ## 实机测试结果

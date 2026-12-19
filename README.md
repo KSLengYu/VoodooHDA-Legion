@@ -10,7 +10,7 @@ Upstream repository: [CloverHackyColor/VoodooHDA](https://github.com/CloverHacky
 
 - Set `IOAudioStreamTerminalType = 1538` (`DisplayPort`) and parsed monitor names from HDA ELD so macOS Sound shows the DisplayPort monitor icon and name (`LG ULTRAGEAR`).
 - Added 64-bit software volume/mute scaling (`AppleAudioClip.cpp`) so CoreAudio volume and mute sliders work on NVIDIA DP endpoints without hardware pin-amp support.
-- Added [LegionHybrid 0.4.2+](https://github.com/KSLengYu/LegionHybrid) `NHDA@0,1` RTD3 suspend/resume notification handling (`0xe0004c40` / `0xe0004c41`).
+- Added [LegionHybrid 0.4.2+](https://github.com/KSLengYu/LYLegionHybrid) `NHDA@0,1` RTD3 suspend/resume notification handling (`0xe0004c40` / `0xe0004c41`).
 - Added a 256-tap linear-phase FIR filter (`tranc/LegionHarmanFIR.h`, coefficients extracted from Lenovo's Windows Nahimic/HARMAN profile `17AA8033_InternalSpeakers.nsx`; vendor-derived tuning data, not original BSD-licensed code) on built-in speaker playback (`48000 Hz`).
 
 ## Tested setup
