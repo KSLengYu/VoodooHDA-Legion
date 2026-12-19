@@ -17,6 +17,7 @@ Upstream repository: [CloverHackyColor/VoodooHDA](https://github.com/CloverHacky
 
 - Cold-boot and `nhdamsg off/on` RTD3 suspend/resume playback passed on RTX 5070 DP (`LG ULTRAGEAR`, `nid=5`, `48000 Hz`, `IOAudioStreamTerminalType = 1538`, software volume/mute).
 - Physical DP unplug/replug in `D0` passed: replugging triggers `unsol tag=HDMI`, re-reads ELD (`nid=5 presence=1 ELD_VALID=1`), keeps `LG ULTRAGEAR` as the default `48000 Hz` output, and resumes playback.
+- Physical DP unplug/replug across full `0 W D3cold -> D0` passed: after `60 s` idle RTD3 power-off (`VoodooHDA RTD3: suspended NVIDIA HDA (0x22eb10de)`, `NHDA` PMCSR `D3`), replugging woke the GPU in `519 ms` (`0xe0004c41 -> 0x0`, `VoodooHDADevice::resume`), re-read the 95-byte ELD (`nid=5 presence=1 ELD_VALID=1`), kept `LG ULTRAGEAR` at `48000 Hz` DisplayPort output, and resumed normal playback.
 
 ## Build
 

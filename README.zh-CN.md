@@ -17,6 +17,7 @@
 
 - RTX 5070 DP 音频（`LG ULTRAGEAR`、`nid=5`、`48000 Hz`、`IOAudioStreamTerminalType = 1538`、软音量与静音）冷启动及 `nhdamsg off/on` 挂起恢复播放通过。
 - `D0` 下物理拔插 DP 线通过：插回自动收到 `unsol tag=HDMI` 重读 ELD（`nid=5 presence=1 ELD_VALID=1`），`LG ULTRAGEAR` 保持 `48000 Hz` 默认输出且声音播放正常。
+- 完整 `0 W D3cold -> D0` 物理拔插 DP 线通过：静置 `60 s` 进入 RTD3 断电（`VoodooHDA RTD3: suspended NVIDIA HDA (0x22eb10de)`、`NHDA` PMCSR 置入 `D3`），插回 `519 ms` 冷唤醒（`0xe0004c41 -> 0x0`、`VoodooHDADevice::resume`），重读 95 字节 ELD（`nid=5 presence=1 ELD_VALID=1`），`LG ULTRAGEAR` 保持 `48000 Hz` DisplayPort 默认输出且正常出声。
 
 ## 编译
 
