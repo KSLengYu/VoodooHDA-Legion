@@ -699,6 +699,9 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	UInt16 config, vendorId;
 	UInt32 gCtl;
 	UInt16 msiCtl;
+	UInt8 origCgctl = 0;
+	bool restoreCgctl = false;
+	IOService *extDpNub = NULL;
 
 	IOLog("VoodooHDA DBG: initHardware() called\n");
 
@@ -791,6 +794,35 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	msiCtl = mPciNub->configRead16(0x62);
 	logMsg("MSI_CTL=0x%04x\n", msiCtl);
 
+	if (vendorId == INTEL_VENDORID) {
+		char extArg[32] = {};
+		int xeArg = 0;
+		bool waitForXe = PE_parse_boot_argn("xegfxextdp", extArg, sizeof(extArg)) ||
+				 (PE_parse_boot_argn("xegfx", &xeArg, sizeof(xeArg)) && xeArg != 0);
+		if (waitForXe) {
+			int waitedMs = 0;
+			for (int i = 0; i < 30 && !extDpNub; i++) {
+				OSDictionary *matching = IOService::serviceMatching("XeGfxExtDisplay");
+				if (matching) {
+					extDpNub = IOService::copyMatchingService(matching);
+					matching->release();
+				}
+				if (extDpNub)
+					break;
+				IOSleep(100);
+				waitedMs += 100;
+			}
+			IOLog("VoodooHDA Intel7f50: waited %dms for XeGfxExtDisplay (found=%d)\n",
+			      waitedMs, extDpNub ? 1 : 0);
+			if (extDpNub)
+				(void)extDpNub->callPlatformFunction("extdpAudioWake", false,
+								     (void *)(uintptr_t)1, NULL, NULL, NULL);
+		}
+		origCgctl = mPciNub->configRead8(0x48);
+		mPciNub->configWrite8(0x48, (UInt8)(origCgctl & ~0x40U));
+		restoreCgctl = true;
+	}
+
 	/*
 	 * Reset controller BEFORE reading capabilities.
 	 * AMD Radeon GPUs report invalid CORB/RIRB size (0) unless
@@ -799,6 +831,45 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	if (!resetController(true)) {
 		errorMsg("error: resetController failed\n");
 		goto done;
+	}
+
+	if (vendorId == INTEL_VENDORID) {
+		UInt8 cgNow = mPciNub->configRead8(0x48);
+		UInt32 gctlNow = readData32(HDAC_GCTL);
+		UInt16 stsNow = readData16(HDAC_STATESTS);
+		UInt16 llch = readData16(0x14);
+		IOByteCount barLen = mBarMap->getLength();
+		IOLog("VoodooHDA Intel7f50: CGCTL=0x%02x(orig=0x%02x) GCTL=0x%08x STATESTS=0x%04x LLCH=0x%04x barLen=0x%llx\n",
+		      (unsigned)cgNow, (unsigned)origCgctl, (unsigned)gctlNow,
+		      (unsigned)stsNow, (unsigned)llch, (unsigned long long)barLen);
+		UInt16 capOff = llch;
+		for (int ci = 0; ci < 16 && capOff >= 0x20 && capOff < 0x4000 && (IOByteCount)(capOff + 4) <= barLen; ci++) {
+			UInt32 hdr = readData32(capOff);
+			UInt16 capId = (UInt16)((hdr >> 16) & 0xFFFU);
+			UInt16 next = (UInt16)(hdr & 0xFFFFU);
+			IOLog("VoodooHDA Intel7f50: cap[%d] off=0x%04x id=0x%03x hdr=0x%08x\n",
+			      ci, (unsigned)capOff, (unsigned)capId, (unsigned)hdr);
+			if (capId == 0x2U && (IOByteCount)(capOff + 8) <= barLen) {
+				UInt32 mlcd = readData32(capOff + 4);
+				UInt32 lcount = mlcd & 0xFU;
+				if (lcount > 8U) lcount = 8U;
+				IOLog("VoodooHDA Intel7f50: MLCAP mlcd=0x%08x lcount=%u\n", (unsigned)mlcd, (unsigned)lcount);
+				for (UInt32 l = 0; l < lcount; l++) {
+					UInt32 lb = (UInt32)capOff + 0x40U + 0x20U * l;
+					if ((IOByteCount)(lb + 0x10U) > barLen)
+						break;
+					IOLog("VoodooHDA Intel7f50:   link[%u]: LCAP=0x%08x LCTL=0x%08x LOSIDV=0x%08x LSDIID=0x%08x\n",
+					      (unsigned)l,
+					      (unsigned)readData32(lb + 0x00U),
+					      (unsigned)readData32(lb + 0x04U),
+					      (unsigned)readData32(lb + 0x08U),
+					      (unsigned)readData32(lb + 0x0CU));
+				}
+			}
+			if (next == 0 || next == capOff)
+				break;
+			capOff = next;
+		}
 	}
 
 	if (!getCapabilities()) {
@@ -838,6 +909,10 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	writeData32(HDAC_INTCTL, HDAC_INTCTL_CIE | HDAC_INTCTL_GIE);
 	IODelay(1000);
 
+	if (extDpNub)
+		(void)extDpNub->callPlatformFunction("extdpAudioWake", false,
+						     (void *)(uintptr_t)0, NULL, NULL, NULL);
+
 	// todo: hdac_config_fetch(&mQuirksOn, &mQuirksOff);
 	mQuirksOn = 0;
 	mQuirksOff = 0;
@@ -845,6 +920,15 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 	enableMsgBuffer(true);
 //	logMsg("Scanning HDA codecs...\n");
 	scanCodecs();
+	if (restoreCgctl && mPciNub) {
+		mPciNub->configWrite8(0x48, (UInt8)(origCgctl | 0x40U));
+		restoreCgctl = false;
+	}
+	if (extDpNub) {
+		OSSafeReleaseNULL(mExtDpNub);
+		mExtDpNub = extDpNub;
+		extDpNub = NULL;
+	}
 	/* Intel display codec: the timer polls for a display coming up (intelHdmiPollPresence) */
 	for (int i = 0; i < HDAC_CODEC_MAX; i++)
 		if (mCodecs[i] && mCodecs[i]->intelVendorNid && mTimerSource)
@@ -922,6 +1006,11 @@ bool VoodooHDADevice::initHardware(IOService *provider)
 
 	result = true;
 done:
+	if (restoreCgctl && mPciNub) {
+		mPciNub->configWrite8(0x48, (UInt8)(origCgctl | 0x40U));
+		restoreCgctl = false;
+	}
+	OSSafeReleaseNULL(extDpNub);
 	if (!result)
 		stop(provider);
 
@@ -1005,6 +1094,7 @@ void VoodooHDADevice::free()
 	RELEASE(mBarMap);
 
 	mPciNub = NULL;
+	OSSafeReleaseNULL(mExtDpNub);
 
 	for (int i = 0; i < HDAC_CODEC_MAX; i++) {
 		Codec *codec = mCodecs[i];
@@ -1136,6 +1226,18 @@ bool VoodooHDADevice::createAudioEngine(Channel *channel)
          * channels exist. */
         if (!atiHDMI && hasPresence) {
           (void) setHDMIEngineDisplayName(NULL, slot, false);
+          if (w) {
+            UInt32 portType = HDA_PARAM_PIN_CAP_DP(w->pin.cap)
+              ? kIOAudioDeviceTransportTypeDisplayPort
+              : kIOAudioDeviceTransportTypeHdmi;
+            slot->engine->mPortType = portType;
+            char eldName[64];
+            if (hasEdidEld && extractMonitorNameFromELD(w->eld, w->eld_len, eldName, sizeof(eldName))) {
+              slot->engine->setPinNameForDigital(eldName, portType, 3U);
+              IOLog("VoodooHDA HDMI: nid=%d initial ELD monitor name '%s' (portType=0x%08x)\n",
+                    hdmiPin, eldName, (unsigned)portType);
+            }
+          }
           if (activateAudioEngine(audioEngine) == kIOReturnSuccess) {
             slot->activated = true;
             result = true;
@@ -1333,6 +1435,19 @@ bool VoodooHDADevice::resume()
 {
 	logMsg("VoodooHDADevice[%p]::resume\n", this);
 
+	int vendorId = mDeviceId & 0xffff;
+	bool isIntel = (vendorId == INTEL_VENDORID);
+	bool hasIntelDisp = false;
+	for (int i = 0; i < HDAC_CODEC_MAX; i++) {
+		if (mCodecs[i] && mCodecs[i]->intelVendorNid != 0) {
+			hasIntelDisp = true;
+			break;
+		}
+	}
+	IOService *extDpNub = (isIntel && hasIntelDisp) ? mExtDpNub : NULL;
+	UInt8 origCgctl = 0;
+	bool restoreCgctl = false;
+
 	LOCK();
 		//Slice - dump PCI to understand what is the sleep issue
 /*	for (int i=0; i<0xff; i+=16) {
@@ -1341,18 +1456,27 @@ bool VoodooHDADevice::resume()
 		logMsg("\n");
 	}*/
 		//Slice - this trick was resolved weird sleep issue
-	int vendorId = mDeviceId & 0xffff;
-	if (vendorId == INTEL_VENDORID) {
+	if (isIntel) {
 		/* TCSEL -> TC0 */
 		UInt8 value = mPciNub->configRead8(0x44);
 		mPciNub->configWrite8(0x44, value & 0xf8);
 			//		logMsg("TCSEL: %02x -> %02x\n", value, mPciNub->configRead8(0x44));
+		origCgctl = mPciNub->configRead8(0x48);
+		mPciNub->configWrite8(0x48, (UInt8)(origCgctl & ~0x40U));
+		restoreCgctl = true;
+		if (extDpNub)
+			(void)extDpNub->callPlatformFunction("extdpAudioWake", false,
+							     (void *)(uintptr_t)1, NULL, NULL, NULL);
 	}
 	disablePCIeNoSnoop(static_cast<UInt16>(vendorId));
 
 	logMsg("Resetting controller...\n");
 	if (!resetController(true)) {
 		errorMsg("error: resetController failed\n");
+		if (restoreCgctl && mPciNub) {
+			mPciNub->configWrite8(0x48, (UInt8)(origCgctl | 0x40U));
+			restoreCgctl = false;
+		}
 		UNLOCK();
 		return false;
 	}
@@ -1374,10 +1498,19 @@ bool VoodooHDADevice::resume()
 	writeData32(HDAC_INTCTL, HDAC_INTCTL_CIE | HDAC_INTCTL_GIE);
 	IODelay(1000);
 
+	if (isIntel && hasIntelDisp)
+		IOLog("VoodooHDA Intel7f50: resume STATESTS=0x%04x CGCTL=0x%02x\n",
+		      (unsigned)readData16(HDAC_STATESTS), (unsigned)mPciNub->configRead8(0x48));
+	if (extDpNub)
+		(void)extDpNub->callPlatformFunction("extdpAudioWake", false,
+						     (void *)(uintptr_t)0, NULL, NULL, NULL);
+
 	for (int codecNum = 0; codecNum < HDAC_CODEC_MAX; codecNum++) {
 		Codec *codec = mCodecs[codecNum];
 		if (!codec)
 			continue;
+		if (codec->intelVendorNid)
+			setupIntelHdmi(codec);
 		for (int funcGroupNum = 0; funcGroupNum < codec->numFuncGroups; funcGroupNum++) {
 			FunctionGroup *funcGroup = &codec->funcGroups[funcGroupNum];
 			if (funcGroup->nodeType != HDA_PARAM_FCT_GRP_TYPE_NODE_TYPE_AUDIO) {
@@ -1408,6 +1541,11 @@ bool VoodooHDADevice::resume()
 				switchHandler(funcGroup, false);
 
 		}
+	}
+
+	if (restoreCgctl && mPciNub) {
+		mPciNub->configWrite8(0x48, (UInt8)(origCgctl | 0x40U));
+		restoreCgctl = false;
 	}
 
 	for (int i = 0; i < mNumChannels; i++) {
@@ -1493,7 +1631,7 @@ bool VoodooHDADevice::resetController(bool wakeup)
 	 * should be of 250us but for some reasons, on it's not enough on my
 	 * computer. Let's use twice as much as necessary to make sure that
 	 * it's reset properly. */
-	IODelay(1000);
+	IODelay(((mDeviceId & 0xffff) == INTEL_VENDORID) ? 2000 : 1000);
 
 	return true;
 }
@@ -3594,14 +3732,29 @@ void VoodooHDADevice::intelHdmiPollPresence()
 		UInt32 sense = sendCommand(HDA_CMD_GET_PIN_SENSE(slot->cad, slot->pinNid), slot->cad);
 		if (sense == HDAC_INVALID || !(sense & (1U << 31)))
 			continue;
+		Widget *widget = slot->channel ? widgetGet(slot->channel->funcGroup, slot->pinNid) : NULL;
+		if (widget && (sense & HDA_CMD_GET_PIN_SENSE_ELD_VALID))
+			hdaa_eld_handler(widget);
 		/* Same steps as updateHDMIEnginePresence() uses to activate one engine */
 		(void) setHDMIEngineDisplayName(NULL, slot, false);
-		Widget *widget = slot->channel ? widgetGet(slot->channel->funcGroup, slot->pinNid) : NULL;
-		if (widget)
-			slot->engine->mPortType = HDA_PARAM_PIN_CAP_DP(widget->pin.cap) ?
-					kIOAudioDeviceTransportTypeDisplayPort : kIOAudioDeviceTransportTypeHdmi;
-		if (activateAudioEngine(slot->engine) == kIOReturnSuccess)
+		if (widget) {
+			UInt32 portType = HDA_PARAM_PIN_CAP_DP(widget->pin.cap)
+				? kIOAudioDeviceTransportTypeDisplayPort
+				: kIOAudioDeviceTransportTypeHdmi;
+			slot->engine->mPortType = portType;
+			char eldName[64];
+			if (widget->eld && widget->eld_len >= 20 &&
+					extractMonitorNameFromELD(widget->eld, widget->eld_len, eldName, sizeof(eldName))) {
+				slot->engine->setPinNameForDigital(eldName, portType, 3U);
+				IOLog("VoodooHDA IntelHDMI: nid=%d ELD monitor name '%s' (portType=0x%08x)\n",
+				      slot->pinNid, eldName, (unsigned)portType);
+			}
+		}
+		if (activateAudioEngine(slot->engine) == kIOReturnSuccess) {
 			slot->activated = true;
+			IOLog("VoodooHDA IntelHDMI: activated cad=%d pin=%d sense=0x%08x eld_len=%d\n",
+			      slot->cad, slot->pinNid, (unsigned)sense, widget ? widget->eld_len : 0);
+		}
 	}
 }
 
@@ -3619,10 +3772,19 @@ void VoodooHDADevice::intelHdmiPrepareStream(Channel *channel)
 	if (!codec->intelVendorNid)
 		return;
 
+	sendCommand(HDA_CMD_SET_POWER_STATE(cad, channel->funcGroup->nid, HDA_CMD_POWER_STATE_D0), cad);
+	UInt32 vendorVerb = 1U;
+	if (PE_parse_boot_argn("voodoohda-intel-vendor-verb", &vendorVerb, sizeof vendorVerb))
+		vendorVerb &= 255U;
+	sendCommand(HDA_CMD_12BIT(cad, codec->intelVendorNid, 0x781, vendorVerb), cad);
 	for (int i = 0; channel->io[i] != -1; i++)
 		sendCommand(HDA_CMD_SET_POWER_STATE(cad, channel->io[i], HDA_CMD_POWER_STATE_D0), cad);
-	if (pin != (nid_t)-1)
+	if (pin != (nid_t)-1) {
 		sendCommand(HDA_CMD_SET_POWER_STATE(cad, pin, HDA_CMD_POWER_STATE_D0), cad);
+		Widget *wp = widgetGet(channel->funcGroup, pin);
+		if (wp && wp->selconn >= 0)
+			widgetConnectionSelect(wp, wp->selconn);
+	}
 }
 
 void VoodooHDADevice::streamSetup(Channel *channel)

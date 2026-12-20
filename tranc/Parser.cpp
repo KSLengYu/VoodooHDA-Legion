@@ -65,6 +65,7 @@ void VoodooHDADevice::scanCodecs()
 	UInt16 stateStatus;
 
 	stateStatus = readData16(HDAC_STATESTS);
+	IOLog("VoodooHDA DBG: scanCodecs STATESTS=0x%04x\n", (unsigned)stateStatus);
 	writeData16(HDAC_STATESTS, stateStatus);
 	for (int i = 0; i < HDAC_CODEC_MAX; i++) {
 		if (HDAC_STATESTS_SDIWAKE(stateStatus, i)) {
@@ -5424,7 +5425,12 @@ void VoodooHDADevice::setupIntelHdmi(Codec* codec)
 		case 0x2806: // CPT
 		case 0x2882: // BYT
 		case 0x2883: // BYT
+			return;
 		default:
+			if (codec->deviceId >= 0x2810 && codec->deviceId <= 0x28FF) {
+				vendor_nid = 2;
+				break;
+			}
 			return;
 	}
 	new_vendor_verb = 0U;
@@ -5435,10 +5441,13 @@ void VoodooHDADevice::setupIntelHdmi(Codec* codec)
 	codec->intelVendorNid = vendor_nid;
 	widgetCaps = sendCommand(HDA_CMD_GET_PARAMETER(cad, vendor_nid, HDA_PARAM_AUDIO_WIDGET_CAP), cad);
 	response = sendCommand(HDA_CMD_12BIT(cad, vendor_nid, 0xF81, 0), cad);
+	UInt32 prevVerb = response;
 	logMsg("VoodooHDA HDMI: setupIntelHdmi: cad %d, vendor_nid %d, widgetCaps 0x%x, vendor_verb 0x%x\n",
 		cad, vendor_nid, widgetCaps, response);
 	response = sendCommand(HDA_CMD_12BIT(cad, vendor_nid, 0x781, new_vendor_verb & 255U), cad);
 	logMsg("VoodooHDA HDMI: setupIntelHdmi: set vendor_verb to 0x%x returned 0x%x\n", new_vendor_verb, response);
 	response = sendCommand(HDA_CMD_12BIT(cad, vendor_nid, 0xF81, 0), cad);
 	logMsg("VoodooHDA HDMI: setupIntelHdmi: reread of vendor_verb gives 0x%x\n", response);
+	IOLog("VoodooHDA IntelHDMI: cad=%d dev=0x%04x vendor_nid=%d verb=0x%x->0x%x\n",
+	      cad, codec->deviceId, vendor_nid, (unsigned)prevVerb, (unsigned)response);
 }

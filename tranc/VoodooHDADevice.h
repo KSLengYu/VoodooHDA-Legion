@@ -106,6 +106,7 @@ public:
 	UInt32 mLayoutId;
 
 	IOPCIDevice *mPciNub;
+	IOService *mExtDpNub;
 	IOMemoryMap *mBarMap;
 	IOVirtualAddress mRegBase;
 
