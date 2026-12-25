@@ -1,4 +1,5 @@
 // Generated from Lenovo official Nahimic/HARMAN profile 17AA8033_InternalSpeakers.nsx (LegionPro5 / v03)
+// Vendor-extracted Lenovo Nahimic/HARMAN tuning coefficients; not covered by the repository's BSD-2-Clause license.
 #ifndef _LEGION_HARMAN_FIR_H
 #define _LEGION_HARMAN_FIR_H
 
